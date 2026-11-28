@@ -14,3 +14,7 @@ Install: it lives in `~/.local/share/gnome-shell/extensions/dongle-monitor@local
 After first install log out/in (Wayland), then `gnome-extensions enable dongle-monitor@local`.
 Debug: `journalctl -f -o cat /usr/bin/gnome-shell`.
 Settings schema changes need `glib-compile-schemas schemas/`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
