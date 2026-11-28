@@ -1,299 +1,350 @@
-import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
-import GUdev from 'gi://GUdev';
 import St from 'gi://St';
+import Clutter from 'gi://Clutter';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-const ACTIVE_MS = 3000;        // "active now" window after the last input event
-const RESCAN_DELAY_MS = 300;   // debounce for udev hotplug bursts
-const REFRESH_SECONDS = 1;     // label refresh while the menu is open
+import {BluezBatteries} from './bluez.js';
+import {BatteryChip, BatteryWidget, TrayIndicator} from './widget.js';
+import {levelOf} from './draw.js';
 
-// Product names that identify a 2.4GHz receiver.
-const NAME_RE = /receiver|dongle|2\.4\s*g|unifying|lightspeed|ultra-?link|bolt|nano|usb\s*rf/i;
-// Known receivers whose name does not say so ("vendor:product", lowercase hex).
-const KNOWN_IDS = new Set([
-    '3434:d028',  // Keychron Ultra-Link 8K
-    '046d:c52b', '046d:c532', '046d:c534', '046d:c539', '046d:c53a',
-    '046d:c53f', '046d:c547', '046d:c548',  // Logitech Unifying / Lightspeed / Bolt
-]);
+const HELPER_TIMEOUT_S = 12;     // kill the helper if a device hangs
+const MENU_REFRESH_MIN_S = 30;   // opening a menu re-queries at most this often
+const FIRST_POLL_DELAY_S = 3;
 
-const ACTIVITY_EVENTS = new Set([
-    Clutter.EventType.MOTION,
-    Clutter.EventType.BUTTON_PRESS,
-    Clutter.EventType.BUTTON_RELEASE,
-    Clutter.EventType.KEY_PRESS,
-    Clutter.EventType.KEY_RELEASE,
-    Clutter.EventType.SCROLL,
-]);
+const nowS = () => Math.floor(GLib.get_real_time() / 1e6);
 
-const normId = (vid, pid) => `${vid}`.toLowerCase().padStart(4, '0') + ':' + `${pid}`.toLowerCase().padStart(4, '0');
-const nowMs = () => GLib.get_monotonic_time() / 1000;
-
-function ago(ms) {
-    const s = Math.round(ms / 1000);
-    if (s < 60) return `${s} s ago`;
+function ago(s) {
+    if (s < 45) return 'just now';
     if (s < 3600) return `${Math.round(s / 60)} min ago`;
     return `${Math.round(s / 3600)} h ago`;
 }
 
-// Collect every USB keyboard/mouse input node, grouped by USB vendor:product.
-function scanUsbInput(client) {
-    const groups = new Map();
-    for (const dev of client.query_by_subsystem('input')) {
-        if (!dev.get_device_file()) continue;                     // event nodes only
-        if (dev.get_property('ID_INPUT') !== '1' || dev.get_property('ID_BUS') !== 'usb') continue;
-        const kb = dev.get_property('ID_INPUT_KEYBOARD') === '1';
-        const mouse = dev.get_property('ID_INPUT_MOUSE') === '1' ||
-            dev.get_property('ID_INPUT_TOUCHPAD') === '1';
-        if (!kb && !mouse) continue;
-
-        const vid = dev.get_property('ID_VENDOR_ID');
-        const pid = dev.get_property('ID_MODEL_ID');
-        if (!vid || !pid) continue;
-        const id = normId(vid, pid);
-
-        let g = groups.get(id);
-        if (!g) {
-            const vendor = (dev.get_property('ID_VENDOR') ?? '').replace(/_/g, ' ');
-            const model = (dev.get_property('ID_MODEL') ?? id).replace(/_/g, ' ');
-            const name = model.toLowerCase().startsWith(vendor.toLowerCase()) ? model : `${vendor} ${model}`.trim();
-            g = {id, name, keyboard: false, mouse: false};
-            groups.set(id, g);
-        }
-        g.keyboard ||= kb;
-        g.mouse ||= mouse;
-    }
-    return groups;
+function batteryIcon(pct) {
+    if (pct === null || pct === undefined) return 'battery-missing-symbolic';
+    if (pct < 5) return 'battery-level-0-symbolic';
+    return `battery-level-${Math.min(100, Math.round(pct / 10) * 10)}-symbolic`;
 }
 
-const Indicator = GObject.registerClass(
-class DongleIndicator extends PanelMenu.Button {
-    _init(ext) {
-        super._init(0.5, '2.4GHz Dongle Monitor');
+const STATUS_TEXT = {
+    no_reply: 'No reply from the device',
+    no_data: 'Connected, but the device does not report its battery',
+    no_access: 'No permission, install the udev rule (see README)',
+    wired: 'Connected by cable, no battery data',
+    error: 'Could not read battery',
+};
+
+// Optional separate top-bar button for one device (icon, bar, percentage + a details menu).
+const DeviceButton = GObject.registerClass(
+class DeviceButton extends PanelMenu.Button {
+    _init(ext, id) {
+        super._init(0.5, `Wireless battery: ${id}`);
         this._ext = ext;
-        this._settings = ext.getSettings();
-        this._client = new GUdev.Client({subsystems: ['input']});
-        this._lastSeen = new Map();     // "vid:pid" -> monotonic ms of last input event
-        this._deviceIds = new Map();    // Clutter.InputDevice -> "vid:pid"
-        this._receivers = new Map();    // "vid:pid" -> group
-        this._rows = new Map();         // "vid:pid" -> {status}
-        this._firstScan = true;
+        this._chip = new BatteryChip();
+        this.add_child(this._chip);
 
-        const box = new St.BoxLayout({style_class: 'panel-status-menu-box'});
-        this._icon = new St.Icon({icon_name: 'input-mouse-symbolic', style_class: 'system-status-icon'});
-        this._count = new St.Label({y_align: Clutter.ActorAlign.CENTER});
-        box.add_child(this._icon);
-        box.add_child(this._count);
-        this.add_child(box);
-
-        this._buildStaticMenu();
-
-        this._uevent = this._client.connect('uevent', (_c, _action, dev) => {
-            if (dev.get_subsystem() === 'input') this._scheduleRescan();
-        });
-        this._stageId = global.stage.connect('captured-event', this._onEvent.bind(this));
-        this._settingIds = ['notify', 'hide-when-empty', 'extra-ids'].map(k =>
-            this._settings.connect(`changed::${k}`, () => this._rescan()));
-        this.menu.connect('open-state-changed', (_m, open) => this._onMenuOpen(open));
-
-        this._rescan();
-    }
-
-    _buildStaticMenu() {
-        this._listSection = new PopupMenu.PopupMenuSection();
-        this._emptyItem = new PopupMenu.PopupMenuItem('No 2.4GHz receiver detected', {reactive: false});
-        this._otherMenu = new PopupMenu.PopupSubMenuMenuItem('Other USB input devices');
-        this.menu.addMenuItem(this._listSection);
-        this.menu.addMenuItem(this._emptyItem);
+        this._title = new PopupMenu.PopupMenuItem('', {reactive: false, can_focus: false,
+            style_class: 'dongle-battery-title'});
+        this._title.label.x_expand = true;
+        this.menu.addMenuItem(this._title);
+        this._source = new PopupMenu.PopupMenuItem('', {reactive: false, can_focus: false});
+        this._source.label.style_class = 'dongle-battery-sub';
+        this.menu.addMenuItem(this._source);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        this.menu.addMenuItem(this._otherMenu);
+
+        const row = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        this._bat = new St.Icon({style_class: 'popup-menu-icon'});
+        const text = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, x_expand: true});
+        this._pct = new St.Label({style_class: 'dongle-battery-pct'});
+        this._sub = new St.Label({style_class: 'dongle-battery-sub'});
+        text.add_child(this._pct);
+        text.add_child(this._sub);
+        row.add_child(this._bat);
+        row.add_child(text);
+        this.menu.addMenuItem(row);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        const refresh = new PopupMenu.PopupMenuItem('Refresh now');
+        refresh.connect('activate', () => this._ext.poll());
+        this.menu.addMenuItem(refresh);
         const prefs = new PopupMenu.PopupMenuItem('Preferences');
         prefs.connect('activate', () => this._ext.openPreferences());
         this.menu.addMenuItem(prefs);
-    }
 
-    // ---- device discovery -------------------------------------------------
-
-    _scheduleRescan() {
-        if (this._rescanTimer) return;
-        this._rescanTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RESCAN_DELAY_MS, () => {
-            this._rescanTimer = 0;
-            this._rescan();
-            return GLib.SOURCE_REMOVE;
+        this.menu.connect('open-state-changed', (_m, open) => {
+            if (open) this._ext.onMenuOpened();
         });
     }
 
-    _rescan() {
-        const extra = new Set(this._settings.get_strv('extra-ids').map(s => s.toLowerCase()));
-        const all = scanUsbInput(this._client);
-        const receivers = new Map();
-        const others = [];
-        for (const g of all.values()) {
-            g.manual = extra.has(g.id) && !KNOWN_IDS.has(g.id) && !NAME_RE.test(g.name);
-            if (KNOWN_IDS.has(g.id) || NAME_RE.test(g.name) || extra.has(g.id)) receivers.set(g.id, g);
-            else others.push(g);
-        }
+    update(s, opts) {
+        const good = s.status === 'ok';
+        const shown = good ? s.battery : s.lastGood;
+        const level = {low: 'dongle-battery-low', medium: 'dongle-battery-medium'}[levelOf(shown, opts.th)] ?? '';
+        const t = nowS();
 
-        if (!this._firstScan && this._settings.get_boolean('notify')) {
-            for (const [id, g] of receivers)
-                if (!this._receivers.has(id)) Main.notify('2.4GHz receiver connected', g.name);
-            for (const [id, g] of this._receivers)
-                if (!receivers.has(id)) Main.notify('2.4GHz receiver removed', g.name);
-        }
-        this._firstScan = false;
-        this._receivers = receivers;
+        this._chip.setDevice(s, this._ext.icon(s.kind), opts);
+        this._title.label.text = s.name;
+        this._source.label.text = s.source === 'bluetooth' ? 'Bluetooth' : '2.4 GHz receiver';
+        this._bat.icon_name = batteryIcon(shown);
+        this._pct.text = shown === null ? 'Unknown' : `${shown}%`;
+        this._pct.style_class = `dongle-battery-pct ${level}`;
+        this._sub.text = good
+            ? (s.source === 'bluetooth' ? (s.charging ? 'Connected, charging' : 'Connected')
+                : `Updated ${ago(t - s.lastGoodAt)}`)
+            : (STATUS_TEXT[s.status] ?? STATUS_TEXT.error) +
+              (s.lastGood !== null ? `, last known ${ago(t - s.lastGoodAt)}` : '');
+    }
+});
 
-        this._rebuildMenu(receivers, others, extra);
-        this._updateStatus();
+export default class WirelessBatteryExtension extends Extension {
+    enable() {
+        this._settings = this.getSettings();
+        this._helper = GLib.build_filenamev([this.path, 'helper.py']);
+        this._icons = new Map();
+        this._dongle = new Map();    // helper.py: 2.4GHz devices + kernel HID batteries (keeps last good value)
+        this._bt = new Map();        // Bluetooth devices from BlueZ
+        this._devices = new Map();   // merged, de-duplicated view used by every surface
+        this._buttons = new Map();   // id -> DeviceButton
+        this._warned = new Set();    // ids already notified as low
+        this._lastPoll = 0;
+        this._busy = false;
+
+        this._settingIds = [
+            this._settings.connect('changed::poll-minutes', () => this._armTimer()),
+            ...['show-tray', 'show-card'].map(k =>
+                this._settings.connect(`changed::${k}`, () => this._setupSurfaces())),
+            ...['show-buttons', 'show-percentage', 'show-bar', 'bar-style', 'low-threshold', 'medium-threshold'].map(k =>
+                this._settings.connect(`changed::${k}`, () => this._sync())),
+        ];
+
+        this._bluez = new BluezBatteries(() => this._onBluez());
+        this._bluez.start();
+        this._setupSurfaces();
+
+        this._firstTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, FIRST_POLL_DELAY_S, () => {
+            this._firstTimer = 0;
+            this.poll();
+            return GLib.SOURCE_REMOVE;
+        });
+        this._armTimer();
     }
 
-    _rebuildMenu(receivers, others, extra) {
-        this._listSection.removeAll();
-        this._rows.clear();
-        for (const g of receivers.values()) {
-            const item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
-            const icons = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER});
-            if (g.keyboard) icons.add_child(new St.Icon({icon_name: 'input-keyboard-symbolic', style_class: 'popup-menu-icon'}));
-            if (g.mouse) icons.add_child(new St.Icon({icon_name: 'input-mouse-symbolic', style_class: 'popup-menu-icon'}));
-            const text = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, x_expand: true});
-            text.add_child(new St.Label({text: `${g.name}  (${g.id})`}));
-            const status = new St.Label({style_class: 'dongle-monitor-status'});
-            text.add_child(status);
-            item.add_child(icons);
-            item.add_child(text);
-            if (g.manual) {
-                const rm = new St.Button({
-                    style_class: 'icon-button', can_focus: true,
-                    child: new St.Icon({icon_name: 'window-close-symbolic', icon_size: 14}),
-                });
-                rm.connect('clicked', () => this._setExtraLater(g.id, false));
-                item.add_child(rm);
+    disable() {
+        for (const k of ['_timer', '_firstTimer', '_kill'])
+            if (this[k]) { GLib.source_remove(this[k]); this[k] = 0; }
+        this._cancel?.cancel();
+        this._proc?.force_exit();
+        this._cancel = this._proc = null;
+        this._bluez?.stop();
+        this._bluez = null;
+        this._teardownSurfaces();
+        for (const id of this._settingIds ?? []) this._settings.disconnect(id);
+        for (const b of this._buttons?.values() ?? []) b.destroy();
+        this._buttons = this._dongle = this._bt = this._devices = this._warned = this._icons = null;
+        this._settings = null;
+    }
+
+    icon(kind) {
+        const custom = {keyboard: 'dongle-keyboard-symbolic', mouse: 'dongle-mouse-symbolic'}[kind];
+        const key = custom ?? kind;
+        if (!this._icons.has(key)) {
+            const themed = {headphones: 'audio-headphones-symbolic', gamepad: 'input-gaming-symbolic',
+                phone: 'phone-symbolic', bluetooth: 'bluetooth-active-symbolic'}[kind];
+            this._icons.set(key, custom
+                ? Gio.icon_new_for_string(GLib.build_filenamev([this.path, 'icons', `${custom}.svg`]))
+                : themed ? new Gio.ThemedIcon({name: themed})
+                    : Gio.icon_new_for_string(GLib.build_filenamev([this.path, 'icons', 'dongle-receiver-symbolic.svg'])));
+        }
+        return this._icons.get(key);
+    }
+
+    // ---- surfaces: system tray indicators + Quick Settings card ---------------------------
+
+    _setupSurfaces() {
+        this._teardownSurfaces();
+        const qs = Main.panel.statusArea.quickSettings;
+        if (qs?.menu) {
+            if (this._settings.get_boolean('show-tray')) {
+                this._tray = new TrayIndicator();
+                qs.addExternalIndicator(this._tray);
             }
-            this._listSection.addMenuItem(item);
-            this._rows.set(g.id, {status});
-        }
-        this._emptyItem.visible = receivers.size === 0;
-
-        this._otherMenu.menu.removeAll();
-        for (const g of others) {
-            const sw = new PopupMenu.PopupSwitchMenuItem(`${g.name}  (${g.id})`, false);
-            sw.connect('toggled', () => this._setExtraLater(g.id, true));
-            this._otherMenu.menu.addMenuItem(sw);
-        }
-        this._otherMenu.visible = others.length > 0;
-    }
-
-    // Changing the setting rebuilds the menu, so do it after the emitting signal returns.
-    _setExtraLater(id, on) {
-        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            if (this._settings) this._setExtra(id, on);
-            return GLib.SOURCE_REMOVE;
-        });
-    }
-
-    _setExtra(id, on) {
-        const ids = new Set(this._settings.get_strv('extra-ids'));
-        if (on) ids.add(id); else ids.delete(id);
-        this._settings.set_strv('extra-ids', [...ids]);   // triggers a rescan
-    }
-
-    // ---- activity tracking --------------------------------------------------
-
-    _onEvent(_stage, event) {
-        if (ACTIVITY_EVENTS.has(event.type())) {
-            const dev = event.get_source_device();
-            if (dev) {
-                let id = this._deviceIds.get(dev);
-                if (id === undefined) {
-                    const vid = dev.get_vendor_id(), pid = dev.get_product_id();
-                    id = vid && pid ? normId(vid, pid) : null;
-                    this._deviceIds.set(dev, id);
-                }
-                if (id && this._receivers.has(id)) {
-                    const wasActive = this._isActive(id);
-                    this._lastSeen.set(id, nowMs());
-                    if (!wasActive) this._updateStatus();
-                    this._armIdleTimer();
-                }
+            if (this._settings.get_boolean('show-card')) {
+                this._widget = new BatteryWidget();
+                // Right below the header row (above the sliders); falls back to the end.
+                const sibling = qs.menu.getFirstItem()?.get_next_sibling();
+                if (sibling) qs.menu.insertItemBefore(this._widget, sibling, 2);
+                else qs.menu.addItem(this._widget, 2);
             }
+            this._qsMenu = qs.menu;
+            this._qsOpenId = qs.menu.connect('open-state-changed', (_m, open) => {
+                if (open) this.onMenuOpened();
+            });
         }
-        return Clutter.EVENT_PROPAGATE;
+        this._sync();
     }
 
-    _isActive(id) {
-        const t = this._lastSeen.get(id);
-        return t !== undefined && nowMs() - t < ACTIVE_MS;
+    _teardownSurfaces() {
+        if (this._qsMenu && this._qsOpenId) this._qsMenu.disconnect(this._qsOpenId);
+        this._qsMenu = null;
+        this._qsOpenId = 0;
+        this._tray?.destroy();
+        this._tray = null;
+        this._widget?.destroy();
+        this._widget = null;
     }
 
-    _armIdleTimer() {
-        if (this._idleTimer) return;
-        this._idleTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ACTIVE_MS + 100, () => {
-            this._idleTimer = 0;
-            this._updateStatus();
-            return GLib.SOURCE_REMOVE;
-        });
+    onMenuOpened() {
+        this._sync();
+        if (nowS() - this._lastPoll > MENU_REFRESH_MIN_S) this.poll();
     }
 
-    _onMenuOpen(open) {
-        if (this._tick) { GLib.source_remove(this._tick); this._tick = 0; }
-        if (!open) return;
-        this._updateStatus();
-        this._tick = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, REFRESH_SECONDS, () => {
-            this._updateStatus();
+    _armTimer() {
+        if (this._timer) GLib.source_remove(this._timer);
+        const minutes = this._settings.get_int('poll-minutes');
+        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, minutes * 60, () => {
+            this.poll();
             return GLib.SOURCE_CONTINUE;
         });
     }
 
-    // ---- presentation -----------------------------------------------------
+    // ---- 2.4GHz + kernel HID: query helper.py (hidraw I/O stays out of the shell process) ----
 
-    _updateStatus() {
-        let anyActive = false;
-        for (const [id, row] of this._rows) {
-            const t = this._lastSeen.get(id);
-            const active = this._isActive(id);
-            anyActive ||= active;
-            row.status.text = t === undefined
-                ? 'Receiver plugged in · no input seen yet'
-                : active ? 'Receiver plugged in · active now'
-                    : `Receiver plugged in · last input ${ago(nowMs() - t)}`;
-            row.status.style_class = active ? 'dongle-monitor-status-live' : 'dongle-monitor-status';
+    poll() {
+        if (this._busy) return;
+        this._busy = true;
+        this._cancel = new Gio.Cancellable();
+        let proc;
+        try {
+            proc = Gio.Subprocess.new(['python3', '-I', this._helper],
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+        } catch (e) {
+            this._busy = false;
+            console.error(`dongle-battery: cannot start helper: ${e.message}`);
+            return;
         }
-        const n = this._receivers.size;
-        this._count.text = n > 0 ? `${n}` : '';
-        this._icon.opacity = n > 0 ? 255 : 110;
-        if (anyActive) this._icon.add_style_class_name('dongle-monitor-active');
-        else this._icon.remove_style_class_name('dongle-monitor-active');
-        this.visible = n > 0 || !this._settings.get_boolean('hide-when-empty');
+        this._proc = proc;
+        this._kill = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, HELPER_TIMEOUT_S, () => {
+            this._kill = 0;
+            proc.force_exit();
+            return GLib.SOURCE_REMOVE;
+        });
+        proc.communicate_utf8_async(null, this._cancel, (p, res) => {
+            if (this._kill) { GLib.source_remove(this._kill); this._kill = 0; }
+            this._busy = false;
+            this._proc = null;
+            try {
+                const [, out] = p.communicate_utf8_finish(res);
+                this._applyHelper(JSON.parse(out));
+            } catch (e) {
+                if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                    console.error(`dongle-battery: helper failed: ${e.message}`);
+            }
+        });
     }
 
-    destroy() {
-        if (this._stageId) global.stage.disconnect(this._stageId);
-        for (const id of this._settingIds) this._settings.disconnect(id);
-        this._client.disconnect(this._uevent);
-        for (const k of ['_rescanTimer', '_idleTimer', '_tick'])
-            if (this[k]) { GLib.source_remove(this[k]); this[k] = 0; }
-        this._stageId = 0;
-        this._lastSeen.clear();
-        this._deviceIds.clear();
-        this._client = null;
-        this._settings = null;
-        super.destroy();
-    }
-});
-
-export default class DongleMonitorExtension extends Extension {
-    enable() {
-        this._indicator = new Indicator(this);
-        Main.panel.addToStatusArea(this.uuid, this._indicator);
+    _applyHelper(data) {
+        const t = nowS();
+        this._lastPoll = t;
+        const next = new Map();
+        for (const d of data.devices) {
+            const prev = this._dongle.get(d.id) ?? {};
+            const s = {...d, source: d.source ?? '2.4ghz', lastGood: prev.lastGood ?? null, lastGoodAt: prev.lastGoodAt ?? 0};
+            if (d.status === 'ok') { s.lastGood = d.battery; s.lastGoodAt = t; }
+            next.set(d.id, s);
+        }
+        this._dongle = next;
+        this._sync();
     }
 
-    disable() {
-        this._indicator?.destroy();
-        this._indicator = null;
+    // ---- Bluetooth: BlueZ events -------------------------------------------------------------
+
+    _onBluez() {
+        if (!this._bluez) return;
+        const t = nowS();
+        const next = new Map();
+        for (const d of this._bluez.devices()) {
+            const prev = this._bt.get(d.id);
+            const changed = !prev || prev.battery !== d.battery;
+            next.set(d.id, {...d, lastGood: d.battery, lastGoodAt: changed ? t : prev.lastGoodAt});
+        }
+        // Discovery and RSSI updates fire many BlueZ signals; only re-render on a real change.
+        const key = m => [...m.values()].map(d => `${d.id}:${d.battery}:${d.name}`).join('|');
+        if (key(next) === key(this._bt)) return;
+        this._bt = next;
+        this._sync();
+    }
+
+    // ---- merge, de-duplicate, render -----------------------------------------------------------
+
+    _merge() {
+        const bt = [...this._bt.values()];
+        const addrs = new Set(bt.map(d => d.addr).filter(Boolean));
+        const all = [...this._dongle.values(), ...bt];
+        const btLike = all.filter(d => d.source === 'bluetooth');
+        const out = new Map();
+        for (const d of all) {
+            // Kernel HID entry for a device BlueZ already reports: keep the BlueZ one.
+            if (d.source === 'bluetooth' && this._dongle.has(d.id) && addrs.has(d.addr)) continue;
+            // A device now connected over Bluetooth is not on its 2.4GHz receiver: hide the receiver entry.
+            if (d.source === '2.4ghz' && d.match?.length &&
+                btLike.some(b => b.kind === d.kind &&
+                    d.match.some(m => b.name.toLowerCase().includes(m)))) continue;
+            out.set(d.id, d);
+        }
+        return out;
+    }
+
+    _sync() {
+        if (!this._devices) return;
+        this._devices = this._merge();
+        const showButtons = this._settings.get_boolean('show-buttons');
+        const th = this._thresholds();
+        const opts = {
+            th,
+            showPct: this._settings.get_boolean('show-percentage'),
+            barStyle: this._settings.get_boolean('show-bar') ? this._settings.get_string('bar-style') : null,
+        };
+
+        for (const [id, rec] of this._devices) {
+            this._checkLow(id, rec);
+            if (showButtons && !this._buttons.has(id)) {
+                const b = new DeviceButton(this, id);
+                this._buttons.set(id, b);
+                Main.panel.addToStatusArea(`${this.uuid}-${id}`, b);
+            }
+        }
+        for (const [id, b] of [...this._buttons]) {
+            if (showButtons && this._devices.has(id)) continue;
+            b.destroy();
+            this._buttons.delete(id);
+        }
+        for (const id of [...this._warned]) if (!this._devices.has(id)) this._warned.delete(id);
+
+        const list = [...this._devices.values()];
+        for (const [id, b] of this._buttons) b.update(this._devices.get(id), opts);
+        this._tray?.setDevices(list, r => this.icon(r.kind), opts);
+        this._widget?.setDevices(list, r => this.icon(r.kind), th);
+    }
+
+    // low = red (also the notification threshold), medium = yellow; medium never below low.
+    _thresholds() {
+        const low = this._settings.get_int('low-threshold');
+        return {low, medium: Math.max(this._settings.get_int('medium-threshold'), low)};
+    }
+
+    _checkLow(id, s) {
+        if (s.status !== 'ok' || !this._settings.get_boolean('notify')) return;
+        const th = this._thresholds().low;
+        if (s.battery <= th && !this._warned.has(id)) {
+            this._warned.add(id);
+            Main.notify('Battery low', `${s.name}: ${s.battery}%`);
+        } else if (s.battery > th + 5) {
+            this._warned.delete(id);
+        }
     }
 }

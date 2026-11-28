@@ -2,17 +2,53 @@
 <schemalist>
   <schema id="org.gnome.shell.extensions.dongle-monitor"
           path="/org/gnome/shell/extensions/dongle-monitor/">
+    <key name="show-tray" type="b">
+      <default>true</default>
+      <summary>Show indicators in the system tray (top-right icon cluster)</summary>
+    </key>
+    <key name="show-card" type="b">
+      <default>true</default>
+      <summary>Show the battery card in the Quick Settings menu</summary>
+    </key>
+    <key name="show-buttons" type="b">
+      <default>false</default>
+      <summary>Show a separate top bar button per device</summary>
+    </key>
+    <key name="show-percentage" type="b">
+      <default>true</default>
+      <summary>Show the percentage next to the icon</summary>
+    </key>
+    <key name="show-bar" type="b">
+      <default>false</default>
+      <summary>Show a small battery bar next to the icon</summary>
+    </key>
+    <key name="bar-style" type="s">
+      <choices>
+        <choice value="horizontal"/>
+        <choice value="vertical"/>
+        <choice value="ring"/>
+      </choices>
+      <default>"horizontal"</default>
+      <summary>Battery bar style: horizontal, vertical, or a ring around the icon</summary>
+    </key>
     <key name="notify" type="b">
       <default>true</default>
-      <summary>Notify on plug/unplug</summary>
+      <summary>Notify when a battery is low</summary>
     </key>
-    <key name="hide-when-empty" type="b">
-      <default>false</default>
-      <summary>Hide the indicator when no receiver is plugged in</summary>
+    <key name="medium-threshold" type="i">
+      <range min="10" max="90"/>
+      <default>50</default>
+      <summary>Medium battery threshold (percent): at or below this the indicator turns yellow</summary>
     </key>
-    <key name="extra-ids" type="as">
-      <default>[]</default>
-      <summary>Extra USB IDs (vendor:product, hex) to treat as 2.4GHz receivers</summary>
+    <key name="low-threshold" type="i">
+      <range min="5" max="50"/>
+      <default>20</default>
+      <summary>Low battery threshold (percent): at or below this the indicator turns red</summary>
+    </key>
+    <key name="poll-minutes" type="i">
+      <range min="1" max="60"/>
+      <default>5</default>
+      <summary>Minutes between battery queries</summary>
     </key>
   </schema>
 </schemalist>

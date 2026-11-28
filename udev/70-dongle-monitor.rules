@@ -1,0 +1,9 @@
+# Let the logged-in user read battery status from the vendor-defined HID
+# interface of the ASUS ROG Omni Receiver (0b05:1ace). Only interface 2 (the
+# vendor interface) is opened up; the keyboard/mouse interfaces stay root-only.
+# Must sort before 73-seat-late.rules for TAG+="uaccess" to take effect.
+#
+# Step 1: remember that this hidraw node sits on USB interface 2.
+SUBSYSTEM=="hidraw", ATTRS{bInterfaceNumber}=="02", ENV{DONGLE_MON_IFACE2}="1"
+# Step 2: if that USB device is the Omni Receiver, grant the seat user access.
+SUBSYSTEM=="hidraw", ENV{DONGLE_MON_IFACE2}=="1", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1ace", TAG+="uaccess"

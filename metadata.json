@@ -1,8 +1,8 @@
 {
   "uuid": "dongle-monitor@local",
-  "name": "2.4GHz Dongle Monitor",
-  "description": "Top-bar indicator for 2.4GHz wireless mouse/keyboard receivers: shows which dongles are plugged in, what they provide (keyboard/mouse), when each last sent input, and notifies on plug/unplug.",
+  "name": "Wireless Battery Monitor",
+  "description": "Battery levels of 2.4GHz receivers (Keychron Ultra-Link 8K mouse, ASUS ROG Omni Receiver keyboard) and Bluetooth devices, as top-bar indicators and an iOS-style card in the Quick Settings menu.",
   "shell-version": ["50"],
   "settings-schema": "org.gnome.shell.extensions.dongle-monitor",
-  "version-name": "1.0"
+  "version-name": "2.0"
 }
