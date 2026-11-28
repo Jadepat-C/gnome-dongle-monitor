@@ -1,0 +1,3 @@
+.dongle-monitor-active { color: -st-accent-color; }
+.dongle-monitor-status { font-size: 0.9em; color: rgba(255, 255, 255, 0.6); }
+.dongle-monitor-status-live { font-size: 0.9em; color: -st-accent-color; }
